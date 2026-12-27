@@ -38,7 +38,6 @@ struct Flags {
     network: Option<String>,
     acknowledge_mainnet: bool,
     insecure_argv: bool,
-    show_seed: bool,
     known: Option<String>,
     roster: Option<String>,
     genesis: Option<String>,
@@ -63,7 +62,6 @@ const KNOWN_FLAGS: &[&str] = &[
     "--network",
     "--acknowledge-mainnet",
     "--insecure-argv",
-    "--show-seed",
     "--known",
     "--roster",
     "--genesis",
@@ -99,9 +97,9 @@ const ORDER_FLAGS: &[&str] = &[
 fn allowed_flags(command: &str, sub: &str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     match (command, sub) {
-        ("key", "new") => out.extend(["--index", "--show-seed"]),
+        ("key", "new") => out.extend(["--index"]),
         ("key", "address" | "pubkey") => out.extend(["--key", "--index", "--insecure-argv"]),
-        ("key", "restore") => out.extend(["--index", "--insecure-argv", "--show-seed"]),
+        ("key", "restore") => out.extend(["--index", "--insecure-argv"]),
         ("register" | "send", _) => {
             out.extend(READ_FLAGS);
             out.extend(SIGN_FLAGS);
@@ -194,7 +192,6 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>), String> {
         network: None,
         acknowledge_mainnet: false,
         insecure_argv: false,
-        show_seed: false,
         known: None,
         roster: None,
         genesis: None,
@@ -256,7 +253,6 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>), String> {
             "--network" => flags.network = Some(value("--network")?),
             "--acknowledge-mainnet" => flags.acknowledge_mainnet = true,
             "--insecure-argv" => flags.insecure_argv = true,
-            "--show-seed" => flags.show_seed = true,
             "--known" => flags.known = Some(value("--known")?),
             "--roster" => flags.roster = Some(value("--roster")?),
             "--genesis" => flags.genesis = Some(value("--genesis")?),
@@ -500,10 +496,132 @@ fn parse_key_value(raw: &str) -> Result<Zeroizing<[u8; 32]>, String> {
 
 fn parse_key_text(raw: &str) -> Result<Zeroizing<[u8; 32]>, String> {
     let raw = raw.trim();
+    if is_q2(raw) {
+        let phrase = Zeroizing::new(q2_to_phrase(raw)?);
+        return seed_from_mnemonic(&phrase);
+    }
     if raw.split_whitespace().count() >= 2 {
         return seed_from_mnemonic(raw);
     }
     parse_seed_hex(raw)
+}
+
+const Q2_CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const Q2_CONST: u32 = 0x2bc8_30a3;
+const Q2_MASK: u32 = 0xfff;
+
+fn is_q2(raw: &str) -> bool {
+    let raw = raw.trim();
+    raw.len() >= 3
+        && (raw.starts_with("Q2") || raw.starts_with("q2"))
+        && !raw.chars().any(char::is_whitespace)
+}
+
+fn q2_polymod(values: &[u8]) -> u32 {
+    const GEN: [u32; 5] = [
+        0x3b6a_57b2,
+        0x2650_8e6d,
+        0x1ea1_19fa,
+        0x3d42_33dd,
+        0x2a14_62b3,
+    ];
+    let mut chk: u32 = 1;
+    for v in values {
+        let top = chk >> 25;
+        chk = ((chk & 0x1ff_ffff) << 5) ^ u32::from(*v);
+        for (i, g) in GEN.iter().enumerate() {
+            if (top >> i) & 1 == 1 {
+                chk ^= g;
+            }
+        }
+    }
+    chk
+}
+
+fn q2_hrp_expand() -> Vec<u8> {
+    let hrp = b"q2";
+    let mut r: Vec<u8> = hrp.iter().map(|c| c >> 5).collect();
+    r.push(0);
+    r.extend(hrp.iter().map(|c| c & 31));
+    r
+}
+
+fn q2_to_five(data: &[u8]) -> Vec<u8> {
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut out = Vec::new();
+    for b in data {
+        acc = ((acc << 8) | u32::from(*b)) & Q2_MASK;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(((acc >> bits) & 31) as u8);
+        }
+    }
+    if bits > 0 {
+        out.push(((acc << (5 - bits)) & 31) as u8);
+    }
+    out
+}
+
+fn q2_to_eight(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut out = Vec::new();
+    for v in data {
+        acc = ((acc << 5) | u32::from(*v)) & Q2_MASK;
+        bits += 5;
+        while bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 5 || ((acc << (8 - bits)) & 0xff) != 0 {
+        return Err("the q2 key is not valid".to_string());
+    }
+    Ok(out)
+}
+
+fn phrase_to_q2(phrase: &str) -> String {
+    let payload: Vec<u8> = phrase.trim().bytes().collect();
+    let data = q2_to_five(&payload);
+    let mut values = q2_hrp_expand();
+    values.extend_from_slice(&data);
+    values.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let m = q2_polymod(&values) ^ Q2_CONST;
+    let checksum: Vec<u8> = (0..6).map(|i| ((m >> (5 * (5 - i))) & 31) as u8).collect();
+    let mut s = String::from("q21");
+    for d in data.iter().chain(checksum.iter()) {
+        s.push(Q2_CHARSET[*d as usize] as char);
+    }
+    s.to_uppercase()
+}
+
+fn q2_to_phrase(q2: &str) -> Result<String, String> {
+    let lower = q2.trim().to_lowercase();
+    let pos = lower.rfind('1').ok_or("the q2 key is not valid")?;
+    if &lower[..pos] != "q2" {
+        return Err("the q2 key is not valid".to_string());
+    }
+    let mut data = Vec::new();
+    for c in lower[pos + 1..].bytes() {
+        let idx = Q2_CHARSET
+            .iter()
+            .position(|&x| x == c)
+            .ok_or("the q2 key is not valid")?;
+        data.push(idx as u8);
+    }
+    if data.len() < 6 {
+        return Err("the q2 key is not valid".to_string());
+    }
+    let mut values = q2_hrp_expand();
+    values.extend_from_slice(&data);
+    if q2_polymod(&values) != Q2_CONST {
+        return Err("the q2 key is not valid".to_string());
+    }
+    let bytes = q2_to_eight(&data[..data.len() - 6])?;
+    let text = String::from_utf8(bytes).map_err(|_| "the q2 key is not valid".to_string())?;
+    Ok(text.trim().to_string())
 }
 
 fn parse_seed_hex(hex: &str) -> Result<Zeroizing<[u8; 32]>, String> {
@@ -527,13 +645,13 @@ fn cmd_key(args: &[String], flags: &Flags) -> Result<(), String> {
             operands(args, 1, 1, "qtv key new")?;
             let seed = generate_seed()?;
             let phrase = mnemonic_from_seed(&seed);
-            if flags.show_seed {
-                print_secret_hex("seed    ", &seed[..])?;
-            }
+            println!("q2      {}", phrase_to_q2(phrase.as_str()));
             println!("phrase  {}", phrase.as_str());
             println!("address {}", account_address(&seed, flags.index));
             println!();
-            println!("Keep the phrase secret. It is the only backup of this key.");
+            println!(
+                "The q2 key imports into a wallet. The phrase is the backup. Keep both secret."
+            );
             Ok(())
         }
         "address" => {
@@ -559,9 +677,8 @@ fn cmd_key(args: &[String], flags: &Flags) -> Result<(), String> {
                 return Err("usage: qtv key restore [<twenty five word phrase> | @file]; omit the phrase to read it from stdin".to_string());
             }
             let seed = seed_from_mnemonic(&phrase)?;
-            if flags.show_seed {
-                print_secret_hex("seed    ", &seed[..])?;
-            }
+            let canon = mnemonic_from_seed(&seed);
+            println!("q2      {}", phrase_to_q2(canon.as_str()));
             println!("address {}", account_address(&seed, flags.index));
             Ok(())
         }
@@ -945,22 +1062,6 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
-fn print_secret_hex(label: &str, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut line = Zeroizing::new(Vec::with_capacity(label.len() + bytes.len() * 2 + 1));
-    line.extend_from_slice(label.as_bytes());
-    for b in bytes {
-        line.push(DIGITS[(b >> 4) as usize]);
-        line.push(DIGITS[(b & 15) as usize]);
-    }
-    line.push(b'\n');
-    let mut out = std::io::stdout().lock();
-    out.write_all(&line)
-        .and_then(|_| out.flush())
-        .map_err(|e| format!("write the seed: {e}"))
-}
-
 fn amount_text(base: u128) -> String {
     let unit = 10u128.pow(u32::from(qcore::DECIMALS));
     format!(
@@ -999,7 +1100,9 @@ fn print_usage() {
     println!("  qtv <command> [flags]");
     println!();
     println!("commands");
-    println!("  key new                          create an account, its phrase and address, add --show-seed for the seed hex");
+    println!(
+        "  key new                          create an account, its q2 key, phrase and address"
+    );
     println!("  key address [<key>]              the address for a key and index");
     println!("  key pubkey  [<key>]              the scheme, public key, and address, for genesis");
     println!("  key restore <phrase>             recover a seed and address from a phrase");
