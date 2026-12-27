@@ -50,7 +50,7 @@ qtv info
 qtv key new
 ```
 
-`qtv key new` prints a seed, a phrase, and an address. Keep the seed and the phrase secret. Fund the address from a faucet or a funded account, then register the key and send.
+`qtv key new` prints a q2 key, a phrase, and an address. The q2 key imports into a wallet and the phrase is the backup. Keep the q2 key and the phrase secret. Fund the address from a faucet or a funded account, then register the key and send.
 
 ```
 (umask 077 && read -rs PHRASE && printf '%s\n' "$PHRASE" > account.key)
@@ -71,13 +71,13 @@ Run `qtv help` for the full list. Every command reads the gateway from `--gatewa
 Account and key work that runs offline. No gateway is contacted.
 
 ```
-qtv key new                     create an account, print its seed, phrase, and address
+qtv key new                     create an account, print its q2 key, phrase, and address
 qtv key address [<key>]         the address for a key and index
 qtv key pubkey  [<key>]         the scheme, public key, and address, for a genesis file
-qtv key restore <phrase>        recover the address from a phrase, add --show-seed to print the seed
+qtv key restore <phrase>        recover the q2 key and address from a phrase
 ```
 
-A `<key>` argument is a seed in hex, a twenty five word phrase in quotes, or `@path` to a file that holds either. When you leave it out the CLI reads `--key` or `QTV_KEY`.
+A `<key>` argument is a q2 key, a seed in hex, or a twenty five word phrase in quotes, or `@path` to a file that holds any of them. When you leave it out the CLI reads `--key` or `QTV_KEY`.
 
 ### account and transactions
 
